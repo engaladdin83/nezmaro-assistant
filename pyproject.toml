@@ -1,6 +1,6 @@
 [project]
 name = "nezmaro_assistant"
-authors = [{ name = "ASMY Co.", email = "info@hdgcommunity.com" }]
+authors = [{ name = "ASMY Co.", email = "support@nezmaro.com" }]
 description = "Ask Nezmaro: the in-ERP assistant button and panel for Nezmaro tenant sites"
 requires-python = ">=3.10"
 readme = "README.md"

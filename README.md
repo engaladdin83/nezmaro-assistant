@@ -14,6 +14,28 @@ written by the control plane at provisioning). The control plane answers
 from the Nezmaro manual and, for data questions, reads the site through its
 read-only tool. Nothing here writes to the ERP.
 
+## Sign-in lands on the edition's desk (0.2.7)
+
+After a one-time login link (the control panel's "Open my ERP") and after a password
+sign-in by anyone without a default workspace, Frappe sends a desk user to its
+default path (`frappe/apps.py`, `get_default_path`). With ERPNext the only app on
+Frappe's apps screen, that was ERPNext's route, `/app/home` -- and the edition
+presets hide Home, so Frappe fell back to the first ERPNext workspace the user may
+see: `/app/accounting`, for every edition (measured on the demo company,
+2026-10-16). The Apps home screen opens only at the bare `/app`, so nobody saw it
+at sign-in.
+
+`hooks.py` now adds one entry to the apps screen, "Nezmaro", whose route is the bare
+`/app`. For two desk apps Frappe answers `/app`, and the desk then opens the user's
+default workspace (Overview, Counter, Clinic, Shop, Service) with the Apps home
+screen on top. The entry uses ERPNext's own permission rule
+(`erpnext.check_app_permission`), so it is listed exactly where ERPNext's is: a
+website user is allowed neither, and a shopper's sign-in keeps landing on the shop.
+A site whose System Settings or user names a default app still goes to that app's
+route (none of ours does). Frappe's user menu "Apps" page (`/apps`) now shows two
+tiles, ERPNext and Nezmaro. Proven on copies of the live sites by section 8 of
+`deploy/upgrade/02-prove-on-copies.sh`.
+
 ## Every language on the User form (0.2.6)
 
 A shop keeps only its own Language row enabled (the control plane's
