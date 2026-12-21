@@ -24,6 +24,8 @@ phone must be a real Egyptian mobile, and one address cannot order all day.
 
 import json
 import re
+from contextlib import contextmanager
+from copy import deepcopy
 
 import frappe
 from frappe import _
@@ -36,6 +38,7 @@ MAX_QTY_PER_LINE = 20
 MAX_LINES = 10
 MAX_ORDERS_PER_PHONE_PER_HOUR = 5
 MAX_ORDERS_PER_IP_PER_HOUR = 15
+MAX_NAME_LENGTH = 60
 DEFAULT_LEAD_DAYS = 2
 CUSTOMER_GROUP_FALLBACK = "Individual"
 TERRITORY_FALLBACK = "All Territories"
@@ -111,6 +114,26 @@ def options() -> dict:
 
 
 # ------------------------------ validation ------------------------------
+
+
+def _clean_name(full_name) -> str:
+    """The name the courier asks for, refused here if a new customer could not have it.
+
+    The engine refuses some names when it creates a customer: one that is also a
+    customer group, its own words for a new record, one too long for the contact's
+    name, which holds it twice. It creates one only for a number it does not know, so
+    the same name would pass for a number on file and tell whoever typed it. Asked of
+    everybody, before the number is looked at.
+    """
+    name = str(full_name or "").strip()
+    if (
+        not 3 <= len(name) <= MAX_NAME_LENGTH
+        or name == "Customer"
+        or name.startswith(("New Customer", "New Contact"))
+        or frappe.db.exists("Customer Group", name)
+    ):
+        frappe.throw(_("Enter the name the courier should ask for."))
+    return name
 
 
 def _clean_phone(phone: str) -> str:
@@ -218,18 +241,34 @@ def _guard_rate_limits(phone: str) -> None:
 # ------------------------------ the parties ------------------------------
 
 
-def _customer_for(full_name: str, phone: str, config: dict) -> str:
-    """One customer per phone number: the same shopper ordering again lands on
-    their own record, so the shop sees a history instead of strangers."""
-    existing = frappe.db.get_value("Contact", {"mobile_no": phone}, "name")
-    if existing:
-        link = frappe.db.get_value(
+def _on_file(phone: str) -> tuple:
+    """(customer, contact) of this number, or (None, None).
+
+    The number can be on other contacts too, a supplier's for example. Those are
+    passed over: the engine refuses an order whose contact is not the customer's.
+    """
+    contacts = frappe.get_all("Contact", filters={"mobile_no": phone}, pluck="name", order_by="creation")
+    for contact in contacts:
+        customer = frappe.db.get_value(
             "Dynamic Link",
-            {"parent": existing, "parenttype": "Contact", "link_doctype": "Customer"},
+            {"parent": contact, "parenttype": "Contact", "link_doctype": "Customer"},
             "link_name",
         )
-        if link and frappe.db.exists("Customer", link):
-            return link
+        if customer and frappe.db.exists("Customer", customer):
+            return customer, contact
+    return None, None
+
+
+def _customer_for(full_name: str, phone: str, config: dict) -> tuple:
+    """(customer, whether this order created them).
+
+    One customer per phone number: the same shopper ordering again lands on
+    their own record, so the shop sees a history instead of strangers. A number is
+    no password, though: anybody can type it. So nothing on a record that was
+    already there is changed, and the answer does not tell that it was."""
+    customer, _contact = _on_file(phone)
+    if customer:
+        return customer, False
     group = config.get("customer_group") or CUSTOMER_GROUP_FALLBACK
     if not frappe.db.exists("Customer Group", group):
         group = CUSTOMER_GROUP_FALLBACK
@@ -261,12 +300,12 @@ def _customer_for(full_name: str, phone: str, config: dict) -> str:
             }
         )
         doc.insert(ignore_permissions=True)
-    return doc.name
+    return doc.name, True
 
 
 def _contact_for(customer: str, full_name: str, phone: str) -> str:
-    existing = frappe.db.get_value("Contact", {"mobile_no": phone}, "name")
-    if existing:
+    owner, existing = _on_file(phone)
+    if existing and owner == customer:
         return existing
     parts = full_name.split(" ", 1)
     contact = frappe.get_doc(
@@ -282,18 +321,28 @@ def _contact_for(customer: str, full_name: str, phone: str) -> str:
     return contact.name
 
 
-def _address_for(customer: str, full_name: str, phone: str, governorate: str, street: str) -> str:
+def _address_for(customer: str, full_name: str, phone: str, governorate: str, street: str, own: bool) -> str:
+    """The address the courier goes to. `own`: this order created the customer.
+
+    On a customer who was already there it must never become THEIR address: whoever
+    typed the number may be a stranger. The engine wants it linked to the customer, or
+    it refuses the order, and then picks a customer's address by the two flags, by the
+    type "Shipping", or, with neither, any one that is not disabled. So it is disabled,
+    which the order does not mind, and the shop can enable it. The type is for webshop,
+    whose cart offers a signed-in customer every "Shipping" and "Billing" address.
+    """
     address = frappe.get_doc(
         {
             "doctype": "Address",
             "address_title": f"{full_name} {phone[-4:]}"[:140],
-            "address_type": "Shipping",
+            "address_type": "Shipping" if own else "Other",
             "address_line1": street[:240],
             "city": governorate[:100],
             "country": "Egypt",
             "phone": phone,
-            "is_primary_address": 1,
-            "is_shipping_address": 1,
+            "is_primary_address": cint(own),
+            "is_shipping_address": cint(own),
+            "disabled": cint(not own),
             "links": [{"link_doctype": "Customer", "link_name": customer}],
         }
     )
@@ -302,6 +351,147 @@ def _address_for(customer: str, full_name: str, phone: str, governorate: str, st
 
 
 # ------------------------------ the order ------------------------------
+
+
+def _confirm_first() -> str:
+    return _("The shop has to confirm this order with you first. Please message us on WhatsApp.")
+
+
+def _not_just_now() -> str:
+    return _("We could not take your order just now. Please message us on WhatsApp.")
+
+
+def _webshop_rights():
+    """Webshop's own way of saving for a shopper, or a refusal that is logged.
+
+    Never a home-made fallback: if webshop moves or renames it, the right answer is
+    a shop that says so, not an order saved with rights nobody reviewed.
+    """
+    try:
+        from webshop.webshop.shopping_cart.cart import system_permissions
+    except ImportError:
+        # Deferred: this request is about to be refused, and a refused request
+        # rolls back everything it wrote, the log included.
+        frappe.log_error(title="Checkout: webshop's system_permissions is missing", defer_insert=True)
+        frappe.throw(_not_just_now())
+    return system_permissions
+
+
+@contextmanager
+def _saving_rights(webshop_rights):
+    """The rights to SAVE an order, and nothing else (0.2.8).
+
+    Since erpnext 15.118.2 saving an order reads each Item with the rights of
+    whoever is asking. A visitor has none, so every visitor's order was refused
+    while the page and its prices kept working. Webshop met the same wall in its
+    own cart; this is its answer: the session's user is Administrator inside the
+    block and the visitor again after it, also when the save fails.
+
+    Administrator may also write prices, which a visitor never could: the engine
+    files a sale's rate (a discounted one included) as the new Item Price when
+    Stock Settings allow it. So that is switched off here, on this request's own
+    copy of the settings; nothing is saved.
+    """
+    with webshop_rights():
+        stock = frappe.get_cached_doc("Stock Settings")
+        files_prices = stock.auto_insert_price_list_rate_if_missing
+        stock.auto_insert_price_list_rate_if_missing = 0
+        try:
+            yield
+        finally:
+            stock.auto_insert_price_list_rate_if_missing = files_prices
+
+
+def _or_say(step, sentence: str):
+    """Runs one step of the save; if the engine refuses it, the shopper reads `sentence`.
+
+    How a message is told apart: by who wrote it, not by its words. Everything a
+    shopper can put right (the item, size, quantity, phone, address, governorate) is
+    refused by THIS file before the save, in words written for them, and gets through
+    untouched. From the moment the order is handed to the engine, a refusal was written
+    for the shop's staff. It can name them and their addresses: a crossed credit limit
+    lists everyone who may extend it, and stops Administrator too when no Credit
+    Controller role is chosen, which is the default. So none of it is shown, whatever
+    it is about, and the engine's own reason goes to the shop's Error Log.
+
+    Anything that is not a refusal (a bug, a busy database) stays what it is, but what
+    the engine said on the way there is dropped too: it would travel in the answer.
+    """
+    try:
+        return step()
+    except (frappe.ValidationError, frappe.PermissionError, frappe.NameError):
+        # Deferred: a refused request rolls back everything it wrote, the log included.
+        frappe.log_error(title="Checkout: the order was refused", defer_insert=True)
+    finally:
+        frappe.clear_messages()
+    # Out here, so that the new error does not carry the engine's one behind it.
+    frappe.throw(sentence)
+
+
+def _ask_the_shops_rules(order) -> None:
+    """A stopped customer, the credit limit and the Authorization Rules, for whoever asks.
+
+    Each lets some roles pass, and Administrator, who saves the order, holds them all.
+    Before the submit the engine does not count this order yet, so its amount is added.
+    """
+    from erpnext.selling.doctype.customer.customer import (
+        check_credit_limit,
+        is_sales_order_credit_check_bypassed,
+    )
+
+    order.validate_party()
+    if not is_sales_order_credit_check_bypassed(order.customer, order.company):
+        check_credit_limit(order.customer, order.company, extra_amount=flt(order.base_grand_total))
+    frappe.get_doc("Authorization Control").validate_approving_authority(
+        order.doctype, order.company, order.base_grand_total, order
+    )
+
+
+def _price_a_trial(trial) -> None:
+    """The engine's own `validate`, as an insert runs it, on an order nobody will save.
+
+    Prices, taxes and discounts are worked out in many steps there, and a list of them
+    kept here would fall behind. Called directly, so no alert, webhook or site script
+    hears of it. The names are made up: taking a real one would leave a gap in the series.
+    """
+    trial.set("__islocal", True)
+    trial._set_defaults()
+    trial._action = "save"
+    for doc in (trial, *trial.get_all_children()):
+        doc.name = frappe.generate_hash(length=10)
+    trial.before_validate()
+    trial.validate()
+
+
+def _save(fields: dict, webshop_rights):
+    """Ask first, save after, and ask as the visitor. Answers with the saved order.
+
+    An alert to Slack or by SMS leaves during the insert ("New") and the submit, and a
+    rollback cannot call it back. So the shop's rules are asked before the insert, on a
+    trial order that is priced and thrown away, and once more before the submit with the
+    amount that was really saved. The trial is made from the same input, not from the
+    order: the engine looks a list price up only where none is given, and a copied order
+    says 0, which hides a discount.
+
+    The submit asks the Authorization Rules again by itself, as Administrator. A rule for
+    the shop's own sales staff binds that user, who has every role, and not a visitor. The
+    order would be stopped there, after the first alert, so it is asked in advance too.
+    """
+    confirm, later = _confirm_first(), _not_just_now()
+
+    def with_rights(step):
+        with _saving_rights(webshop_rights):
+            step()
+
+    trial, order = (frappe.get_doc(deepcopy(fields)) for _copy in range(2))
+    trial.flags.ignore_permissions = order.flags.ignore_permissions = True
+    _or_say(lambda: with_rights(lambda: _price_a_trial(trial)), later)
+    _or_say(lambda: _ask_the_shops_rules(trial), confirm)
+    _or_say(lambda: with_rights(lambda: _ask_the_shops_rules(trial)), confirm)
+    _or_say(lambda: with_rights(lambda: order.insert(ignore_permissions=True)), later)
+    _or_say(lambda: _ask_the_shops_rules(order), confirm)
+    _or_say(lambda: with_rights(order.submit), later)
+    return order
 
 
 @frappe.whitelist(allow_guest=True)
@@ -320,9 +510,7 @@ def place_order(
     if not _enabled(config):
         frappe.throw(_("Online ordering is not switched on for this shop yet."))
 
-    full_name = str(full_name or "").strip()
-    if len(full_name) < 3:
-        frappe.throw(_("Enter the name the courier should ask for."))
+    full_name = _clean_name(full_name)
     street = str(address or "").strip()
     if len(street) < 10:
         frappe.throw(_("Enter the full address: street, building and flat."))
@@ -357,29 +545,35 @@ def place_order(
     if free_over and goods_total >= free_over:
         fee = 0.0
 
-    customer = _customer_for(full_name, phone, config)
-    contact = _contact_for(customer, full_name, phone)
-    shipping = _address_for(customer, full_name, phone, governorate, street)
+    webshop_rights = _webshop_rights()  # asked before anything is created
+    confirm, later = _confirm_first(), _not_just_now()
+    customer, is_new = _or_say(lambda: _customer_for(full_name, phone, config), later)
+    # A customer the shop stopped is told so before a contact or an address is written.
+    party = frappe.get_doc({"doctype": "Sales Order", "customer": customer, "company": company})
+    _or_say(party.validate_party, confirm)
+    contact = _or_say(lambda: _contact_for(customer, full_name, phone), later)
+    shipping = _or_say(lambda: _address_for(customer, full_name, phone, governorate, street, is_new), later)
 
-    order = frappe.get_doc(
-        {
-            "doctype": "Sales Order",
-            "customer": customer,
-            "order_type": "Sales",
-            "transaction_date": nowdate(),
-            "delivery_date": add_days(nowdate(), cint(config.get("lead_days")) or DEFAULT_LEAD_DAYS),
-            "company": company,
-            "currency": config.get("currency") or "EGP",
-            "selling_price_list": config.get("price_list") or "Standard Selling",
-            "customer_address": shipping,
-            "shipping_address_name": shipping,
-            "contact_person": contact,
-            "contact_mobile": phone,
-            "items": order_items,
-        }
-    )
+    fields = {
+        "doctype": "Sales Order",
+        "customer": customer,
+        "order_type": "Sales",
+        "transaction_date": nowdate(),
+        "delivery_date": add_days(nowdate(), cint(config.get("lead_days")) or DEFAULT_LEAD_DAYS),
+        "company": company,
+        "currency": config.get("currency") or "EGP",
+        "selling_price_list": config.get("price_list") or "Standard Selling",
+        "customer_address": shipping,
+        "shipping_address_name": shipping,
+        "contact_person": contact,
+        # Who the courier asks for. The customer on file can have another name: the shop
+        # sees both on the order, and the visitor is told nothing.
+        "contact_display": full_name,
+        "contact_mobile": phone,
+        "items": order_items,
+    }
     if notes:
-        order.terms = str(notes)[:1000]
+        fields["terms"] = str(notes)[:1000]
 
     account = config.get("freight_account")
     if fee > 0 and account and frappe.db.exists("Account", account):
@@ -392,20 +586,18 @@ def place_order(
         cost_center = config.get("cost_center")
         if cost_center and frappe.db.exists("Cost Center", cost_center):
             tax_row["cost_center"] = cost_center
-        order.append("taxes", tax_row)
+        fields["taxes"] = [tax_row]
 
-    order.flags.ignore_permissions = True
-    order.insert(ignore_permissions=True)
-    order.submit()
+    order = _save(fields, webshop_rights)
     frappe.db.commit()
 
+    # Only what the visitor brought or was quoted. Not the customer, and not the order's
+    # own total: the engine may have taken that customer's discount off.
     return {
         "order": order.name,
-        "total": flt(order.grand_total),
         "goods_total": flt(goods_total),
         "delivery_fee": flt(fee),
         "currency": order.currency,
-        "customer": customer,
     }
 
 

@@ -14,6 +14,24 @@ written by the control plane at provisioning). The control plane answers
 from the Nezmaro manual and, for data questions, reads the site through its
 read-only tool. Nothing here writes to the ERP.
 
+## A visitor's order is saved with webshop's rights (0.2.8)
+
+Since erpnext 15.118.2 saving a Sales Order reads each Item with the rights of whoever is
+asking, and a visitor has none, so the guest checkout answered 403. `checkout.py` now saves
+and submits the order, and nothing else, inside webshop's own `system_permissions()`. Input
+checks, prices, fees, limits and the customer's records still run as the visitor. The
+order's owner is therefore Administrator, where it was Guest. While the order is saved the
+engine may not file its rate as the item's new price.
+
+A frozen or disabled customer, the credit limit (with this order counted) and the
+Authorization Rules are asked as the visitor, on a trial order before anything of the order is
+saved and again before the submit: an alert to Slack or by SMS leaves during the save, and a rollback
+cannot call it back. The app's own refusals, the ones a shopper can act on, are shown as they
+are. A refusal by the engine was written for the shop's staff and may name them, so the
+shopper reads a neutral sentence and the reason is in the Error Log, under "Checkout: the
+order was refused". If webshop ever moves that helper, the shopper is told
+to message the shop and an Error Log says why.
+
 ## Sign-in lands on the edition's desk (0.2.7)
 
 After a one-time login link (the control panel's "Open my ERP") and after a password
@@ -194,6 +212,34 @@ quotation, so a shopper cannot place an order at all.
   the site's own Item Price and Pricing Rules, adds the delivery fee for the
   shopper's governorate, creates the Customer, Address and Contact, and submits
   a Sales Order. Nothing the browser sends decides a price.
+  **One customer per phone number, and a number is no password (0.2.8).** An
+  order with a number already on file lands on that customer, so the shop keeps one
+  history. Whoever typed it may be a stranger, so:
+  - the answer is the order number and what was quoted, the same for every number:
+    no customer name, and not the order's own total, which can hold that customer's
+    private discount;
+  - nothing on the Customer, their Contact or their addresses changes. The typed
+    address is linked to them, because the engine refuses the order otherwise, but as
+    type "Other", with neither flag and **disabled**: the engine then never offers it
+    on a later order. Enable it in the desk if it really is the customer's new one.
+    Only an order that creates the customer makes the typed address their own;
+  - the order, its delivery note and its invoice carry the typed address, and the
+    typed name in **Contact**, beside the customer's own name. Two different names on
+    one order are the sign to call before shipping;
+  - a name that only a new customer could not have (a customer group's, "New
+    Customer ...", more than 60 letters) is refused for every number, before the
+    number is looked at: it would otherwise fail for an unknown number only.
+
+  What a visitor can still learn: a number whose customer the shop has frozen,
+  disabled or put over the credit limit is asked to message the shop, where an unknown
+  number would order. For a known number with a credit limit, trying baskets of
+  different sizes also shows roughly how much credit that customer has left: the
+  largest basket that still orders is about that much.
+
+  Two places do not look at "disabled", and take the typed address of a customer who
+  has no better one: webshop's own cart, for a customer who signs in and has no other
+  address, and a Delivery Trip whose stop is typed by hand for a customer without a
+  shipping address. A stop made from the delivery note carries the right one.
 - `www/order.html` — the one-page checkout: name, mobile, governorate, address.
   Server-rendered, so it is complete before any script runs.
 - `public/js/shop.bundle.js` — a **Buy now** button beside the engine's own, on
